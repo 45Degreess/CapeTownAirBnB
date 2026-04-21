@@ -1,0 +1,666 @@
+---
+title: "Cape Town Airbnb"
+subtitle: "Cape Town Airbnb Listing Analysis"
+date: "`r format(Sys.Date(), '%d %B %Y')`"
+output:
+  pdf_document:
+    toc: true
+    toc_depth: 2
+    number_sections: true
+    fig_caption: true
+    latex_engine: xelatex
+header-includes:
+  - \usepackage{booktabs}
+  - \usepackage{float}
+  - \floatplacement{figure}{H}
+  - \usepackage{caption}
+  - \captionsetup[table]{skip=5pt}
+---
+
+```{r setup, warning=FALSE, message=FALSE, echo=FALSE}
+rm(list = ls())
+
+knitr::opts_chunk$set(
+  echo    = FALSE,
+  warning = FALSE,
+  message = FALSE,
+  fig.align = "center",
+  fig.width  = 7,
+  fig.height = 4.5
+)
+
+library(kableExtra)
+library(caret)
+library(tidyverse)
+library(pROC)
+library(ranger)
+library(gbm)
+library(vip)
+library(pdp)
+library(gridExtra)
+library(grid)
+library(ggplot2)
+library(dplyr)
+library(corrplot)
+library(glmnet)
+
+```
+
+\newpage
+
+# Introduction
+
+The effort that short-term rental platforms such as Airbnb have on the housing markets in cities worldwide has been well documented. Cape Town is no exception to this as rapid growth in Airbnb supply has lead to a significant effect on residential rents and long-term housing supple.This lead to concerns about professional hosting behaviour displacing permanent residents. Understanding which listings are likely to influence the market prices is therefore of both economic and policy relevance.
+
+This report uses a snapshot of Cape Town Airbnb listings from 2025 to build and evaluate binary classification models that predict whether a listing falls in the top 25\% of prices. Four modelling approaches are compared: regularised elastic-net logistic regression, random forest, gradient-boosted trees (GBM), and $k$-nearest neighbours (KNN). The selected model is then interpreted through variable importance and partial dependence plots, and its decision threshold is optimised to maximise the F1 score on the test set through cross validation.
+
+---
+
+```{r data-load}
+# max(as.Date(listings$host_since)) -> 2025-09-12 thus reference date 2026-01-01
+listings <- read.csv("listings.csv") |>
+  mutate(
+    host_since           = as.numeric(as.Date("2026-01-01") -as.Date(as.character(host_since))),
+    host_listings_count  = as.numeric(host_listings_count),
+    host_response_rate   = as.numeric(host_response_rate),
+    host_acceptance_rate = as.numeric(host_acceptance_rate),
+    n_verifications      = lengths(strsplit(host_verifications, ","))
+  ) |>
+  select(-id, -host_id, -host_verifications)
+
+n <- nrow(listings)
+set.seed(2026)
+t_idx      <- sample(n, 0.8 * n)
+train_set  <- listings[t_idx, ]
+test_set   <- listings[-t_idx, ]
+```
+
+# Data Preparation
+
+`id` and `host_id` were removed as they carry no predictive information.
+The data were split 80/20 into a training set ($n = `r nrow(train_set)`$) and a test set ($n = `r nrow(test_set)`$). The split was performed before any target variable decisions so that the test set plays no role in model development. 
+
+
+# Question 1 – Creating a Target Variable
+
+## Choice of Definition
+
+The **HighPrice** definition was selected:
+
+$$\text{HighPrice}_i = \begin{cases} 1 & \text{if } \text{price}_i > x^{\text{th}} \text{ percentile} \\ 0 & \text{otherwise} \end{cases}$$
+
+Price is the most direct indicator of a listing's impact on housing affordability and long-term rental supply. The other two definitions describe supply characteristics of a listing, whereas housing affordability is determined by cost. A frequently available or professionally managed listing at a low price poses no affordability concern. It is the price itself that constitutes the burden on renters and buyers. 
+
+## Choosing $x$
+
+```{r q1-threshold, fig.cap="Training-set price distribution with candidate percentile thresholds overlaid.", fig.height=3.5}
+hist_data <- data.frame(price = train_set$price)
+
+candidates <- quantile(train_set$price, probs = c(0.5, 0.6, 0.7, 0.75, 0.8))
+
+x_max   <- quantile(train_set$price, 0.95)
+h       <- hist(train_set$price[train_set$price <= x_max], breaks = 60, plot = FALSE)
+y_max   <- max(h$counts)
+y_steps <- y_max * c(0.95, 0.85, 0.75, 0.65, 0.55)  # seperate labels
+colours <- c("grey", "orange", "green", "red", "purple")
+
+ggplot(hist_data |> filter(price <= x_max), aes(x = price)) +
+  geom_histogram(bins = 60, fill = "steelblue", colour = "white") +
+  geom_vline(xintercept = candidates, linetype = "dashed",
+             colour = colours, linewidth = 0.9) +
+  annotate("text",
+           x      = candidates + (x_max * 0.02),
+           y      = y_steps,
+           label  = paste0("Q", c(50, 60, 70, 75, 80),
+                           " (ZAR ", round(candidates), ")"),
+           colour = colours, hjust = 0, size = 2.8, fontface = "bold") +
+  scale_x_continuous(labels = scales::comma) +
+  labs(title = "Training Set Price Distribution (zoomed to 95th percentile)",
+       x = "Daily Price (ZAR)", y = "Count") +
+  theme_minimal()
+```
+The 75th percentile ($x = 75$) was selected as the threshold. The price distribution is right-skewed with the bulk of listings cluster below ZAR 2,500, after which the distribution thins considerably. The 75th percentile sits just beyond this natural thinning point differentiating between typical and genuinely high-priced listings. Values higher than the 75th percentile will provide a large class imbalance. Setting this threshold below the 70th percentile capture too broad a price range to be meaningfully "high".
+
+```{r}
+q <- quantile(train_set$price, 0.75)
+
+## Remove the price var and add HighPrice 
+train_set <- train_set |>
+  mutate(HighPrice = factor(ifelse(price > q, "Yes", "No"))) |>
+  select(-price) |>
+  mutate(across(where(is.character), as.factor)) 
+
+test_set <- test_set |>
+  mutate(HighPrice = factor(ifelse(price > q, "Yes", "No"))) |>
+  select(-price) |>
+  mutate(across(where(is.character), as.factor))
+
+train_tab <- table(train_set$HighPrice)
+test_tab  <- table(test_set$HighPrice)
+```
+
+
+
+# Question 2 – Model Development and Selection
+
+## Modelling Infrastructure
+
+```{r helpers}
+f1_summary <- function(data, lev = NULL, model = NULL) {
+  t  <- table(predicted = data$pred, actual = data$obs)
+  f1 <- F_meas(t, relevant = lev[2], beta = 1)
+  c(F1 = f1)
+}
+
+cntrl <- trainControl(
+  method          = "cv",
+  number          = 10,
+  classProbs      = TRUE,
+  summaryFunction = f1_summary,
+  savePredictions = "final" #only save final results 
+)
+
+get_cv_metrics <- function(fit, model_name, tau = 0.5) {
+  pred       <- fit$pred
+  class_pred <- factor(ifelse(pred$Yes >= tau, "Yes", "No"),
+                       levels = c("No", "Yes"))
+  cm      <- confusionMatrix(class_pred, pred$obs, positive = "Yes")
+  roc_obj <- roc(pred$obs, pred$Yes, quiet = TRUE)
+  data.frame(
+    Model       = model_name,
+    Accuracy    = round(cm$overall["Accuracy"],    3),
+    F1          = round(cm$byClass["F1"],          3),
+    Precision   = round(cm$byClass["Precision"],   3),
+    Recall      = round(cm$byClass["Recall"],      3),
+    Specificity = round(cm$byClass["Specificity"], 3),
+    AUROC       = round(auc(roc_obj),              3),
+    row.names   = NULL
+  )
+}
+```
+
+All models were trained using 10-fold cross-validation, with the F1 score used as the tuning metric throughout. A single `trainControl` object was used across all models to ensure comparability of CV metrics. Seeds were set at each model call for reproducibility.
+
+## Model 1 – Elastic-Net Logistic Regression
+
+The elastic-net penalizes the log-likelihood of a logistic regression model with a combination of $L_1$ (lasso) and $L_2$ (ridge) penalties:
+
+$$penalty = \lambda \left[ (1-\alpha)\sum_j \beta_j^2 + \alpha \sum_j |\beta_j| \right]$$
+
+The mixing parameter $\alpha \in [0, 1]$ interpolates between pure ridge ($\alpha = 0$) and pure lasso ($\alpha = 1$). All predictors were centered and scaled prior to fitting.
+
+**Hyperparameter search space:** $\alpha \in \{0, 0.1, 0.2, \ldots, 1.0\}$ (11 values); $\lambda \in [10^{-4},\, 10^{1}]$ on a log scale (30 values). This gave $11 \times 30 = 330$ candidate combinations.
+
+```{r q2-en, fig.cap="Elastic-net CV F1 across the hyperparameter grid. The red point marks the optimal combination.", fig.height=4}
+
+# en_grid <- expand.grid(alpha  = seq(0, 1, 0.1),
+#                        lambda = 10^seq(-4, 1, length = 30))
+# set.seed(2026)
+# en_fit <- train(HighPrice ~ ., data = train_set, method = "glmnet",
+#                 trControl = cntrl, tuneGrid = en_grid, metric = "F1",
+#                 preProcess = c("center", "scale"), family = "binomial")
+# save(en_fit, file = "en_fit.RData")
+load("en_fit.RData")
+
+en_results <- en_fit$results
+
+ggplot(en_results,
+       aes(x = lambda, y = F1,
+           colour = factor(alpha), group = factor(alpha))) +
+  geom_line(linewidth = 0.6) +
+  geom_point(size = 1) +
+  scale_x_log10() +
+  geom_point(
+    data = en_results[en_results$alpha  == en_fit$bestTune$alpha &
+                      en_results$lambda == en_fit$bestTune$lambda, ],
+    aes(x = lambda, y = F1),
+    colour = "red", size = 3, shape = 18) +
+  labs(title  = "Elastic-net: CV F1 across Hyperparameter Grid",
+       x      = expression(lambda ~ "(log scale)"),
+       y      = "CV F1",
+       colour = expression(alpha)) +
+  theme_minimal(base_size = 10) +
+  theme(legend.position = "right")
+
+en_metrics <- get_cv_metrics(en_fit, "Elastic-net")
+```
+
+The optimal hyperparameters to maximize the F1 score of the training set were $\alpha = `r en_fit$bestTune$alpha`$ and $\lambda = `r round(en_fit$bestTune$lambda, 5)`$. A value of $\alpha$ closer to 1 suggests that lasso-type regularization was preferred, implying that many predictors contribute little to classification and are effectively shrunk to zero. The relatively small optimal $\lambda$ indicates that only mild regularization was necessary once irrelevant features were removed.
+
+
+## Model 2 – Random Forest
+
+A random forest fits an ensemble of decorrelated decision trees by (i) bootstrap-sampling the training data for each tree and (ii) restricting each split to a random subset of `mtry` predictors. Predictions are averaged across all trees.
+
+**Hyperparameter search space:**
+- `mtry` $\in \{2, 3, \ldots, p\}$ where $p$ is the number of features;
+- `splitrule` $\in \{$`gini`, `hellinger`$\}$ (the criterion used to evaluate splits);
+- `min.node.size` $\in \{2, 4, 6, 8, 10\}$ (the minimum number of observations in terminal node).
+
+The `hellinger` split rule can be advantageous under class imbalance as it normalizes the impurity measure by class frequencies.
+
+```{r q2-rf, fig.cap="Random forest CV F1 across the hyperparameter grid (faceted by split rule). The red point marks the optimal combination.", fig.height=4}
+# p       <- ncol(train_set) - 1
+# rf_grid <- expand.grid(mtry = 2:p, splitrule = c("gini", "hellinger"),
+#                        min.node.size = c(2, 4, 6, 8, 10))
+# set.seed(2026)
+# rf_fit <- train(HighPrice ~ ., data = train_set, method = "ranger",
+#                 trControl = cntrl, tuneGrid = rf_grid, metric = "F1",
+#                 importance = "permutation") #use permutation importance
+# save(rf_fit, file = "rf_fit.RData")
+load("rf_fit.RData")
+
+rf_results <- rf_fit$results
+
+ggplot(rf_results,
+       aes(x = mtry, y = F1,
+           colour = factor(min.node.size),
+           group  = factor(min.node.size))) +
+  geom_line(linewidth = 0.6) +
+  geom_point(size = 1) +
+  facet_wrap(~ splitrule) +
+  geom_point(
+    data = rf_results[rf_results$mtry          == rf_fit$bestTune$mtry &
+                      rf_results$min.node.size == rf_fit$bestTune$min.node.size &
+                      rf_results$splitrule     == rf_fit$bestTune$splitrule, ],
+    aes(x = mtry, y = F1),
+    colour = "red", size = 3, shape = 18) +
+  labs(title  = "Random Forest: CV F1 across Hyperparameter Grid",
+       x      = "mtry",
+       y      = "CV F1",
+       colour = "min.node.size") +
+  theme_minimal(base_size = 10) +
+  theme(legend.position = "right")
+
+rf_metrics <- get_cv_metrics(rf_fit, "Random Forest")
+```
+
+As seen above, the F1 Score increases regardless of `splitrule` or `min.node.size` with `mtry`. This suggests that a high number of features would be used in the optimal configuration. It can also be seen from the figure that both `splitrule` performed similarly however `hellinger` seemeed to perform better with less features that `gini`. It is not very clear from the graph which `min.node.size` performed the best as the results are similar. It turned out that the optimal configuration was `mtry` $= `r rf_fit$bestTune$mtry`$, `splitrule` $=$ `r rf_fit$bestTune$splitrule`, and `min.node.size` $= `r rf_fit$bestTune$min.node.size`$. 
+
+## Model 3 – Gradient Boosted Trees (GBM)
+
+Gradient boosting sequentially fits trees to the residuals of the current tree causing the tree to learn from the mistakes of previous one. Trees are controlled by a shrinkage (learning rate) parameter that limits overfitting.
+
+**Hyperparameter search space:**
+- `n.trees` $\in \{100, 200, 500, 1000\}$ (number of iterations);
+- `interaction.depth` $\in \{1, 2, 4, 6\}$ (maximum tree depth);
+- `shrinkage` $\in \{0.01, 0.05, 0.1\}$ (learning rate);
+- `n.minobsinnode` $\in \{5, 10\}$ (the minimum number of observations in node).
+
+This yielded $4 \times 4 \times 3 \times 2 = 96$ candidate combinations.
+
+```{r q2-gbm, fig.cap="GBM CV F1 across the hyperparameter grid. The red point marks the optimal combination.", fig.height=5}
+# gbm_grid <- expand.grid(n.trees = c(100, 200, 500, 1000),
+#                         interaction.depth = c(1, 2, 4, 6),
+#                         shrinkage = c(0.01, 0.05, 0.1),
+#                         n.minobsinnode = c(5, 10))
+# set.seed(2026)
+# gbm_fit <- train(HighPrice ~ ., data = train_set, method = "gbm",
+#                  trControl = cntrl, tuneGrid = gbm_grid, metric = "F1",
+#                  preProcess = c("center", "scale"))
+# save(gbm_fit, file = "gbm_fit.RData")
+load("gbm_fit.RData")
+
+gbm_results <- gbm_fit$results
+
+ggplot(gbm_results,
+       aes(x = n.trees, y = F1,
+           colour = factor(shrinkage),
+           group  = factor(shrinkage))) +
+  geom_line(linewidth = 0.6) +
+  geom_point(size = 1) +
+  facet_grid(n.minobsinnode ~ interaction.depth, labeller = label_both) +
+  geom_point(
+    data = gbm_results[gbm_results$n.trees          == gbm_fit$bestTune$n.trees &
+                       gbm_results$interaction.depth == gbm_fit$bestTune$interaction.depth &
+                       gbm_results$shrinkage         == gbm_fit$bestTune$shrinkage &
+                       gbm_results$n.minobsinnode    == gbm_fit$bestTune$n.minobsinnode, ],
+    aes(x = n.trees, y = F1),
+    colour = "red", size = 3, shape = 18) +
+  labs(title  = "GBM: CV F1 across Hyperparameter Grid",
+       x      = "Number of Trees",
+       y      = "CV F1",
+       colour = "Shrinkage") +
+  theme_minimal(base_size = 9) +
+  theme(legend.position = "right")
+
+gbm_metrics <- get_cv_metrics(gbm_fit, "GBM")
+```
+
+A shrinkage rate of 0.01 produced noticeably weaker performance across all configurations, suggesting the learning rate was too slow for the algorithm to converge within the tree budget considered. At the other extreme, performance generally improved with the number of trees, peaking at 1000. This was not extended further as additional trees risk overfitting the training data without meaningful generalization gains.
+
+The optimal configuration was `n.trees` $= `r gbm_fit$bestTune$n.trees`$, `interaction.depth` $= `r gbm_fit$bestTune$interaction.depth`$, `shrinkage` $= `r gbm_fit$bestTune$shrinkage`$, and `n.minobsinnode` $= `r gbm_fit$bestTune$n.minobsinnode`$.
+
+## Model 4 – K-Nearest Neighbours
+
+KNN classifies an observation by majority vote among its $k$ nearest neighbours in feature space. It is highly sensitive to irrelevant features and scale differences thus feature selection was performed and features were scaled. The following process was done: 
+
+**Stage 1 – Feature selection:** The top-$n$ features were selected using random forest permutation importance, evaluating $n \in \{4, 5, \ldots, 15\}$. For each $n$, the best CV F1 was recorded across a $k$-grid. The value of $n$ yielding the highest best-CV F1 was retained.
+
+**Stage 2 – Neighbour tuning:** With the selected feature subset fixed, $k \in \{5, 10, 15, \ldots, 100\}$ (step of 5) was searched.
+
+All features were centred and scaled before fitting.
+
+```{r q2-knn-load}
+vip_rf_imp <- vi(rf_fit) |>
+  arrange(desc(Importance)) |>
+  pull(Variable) |>
+  intersect(names(train_set)) #only include features in training set to avoid dummy variables
+
+# Training code (commented out):
+# knn_grid <- expand.grid(k = seq(5, 100, by = 5))
+# set.seed(2026)
+# best_f1 <- -Inf; knn_fit <- NULL; best_n <- NULL
+# f1_by_nfeatures <- data.frame(n_vars = integer(), F1 = numeric())
+# for (n in seq(4, 15, by = 1)) { #loop over features
+#   train_sub <- train_set[, c(vip_rf_imp[1:n], "HighPrice")]
+#   fit_n <- train(HighPrice ~ ., data = train_sub, method = "knn",
+#                  trControl = cntrl, tuneGrid = knn_grid, metric = "F1",
+#                  preProcess = c("center", "scale"))
+#   f1 <- fit_n$results$F1[fit_n$results$k == fit_n$bestTune$k]
+#   f1_by_nfeatures <- rbind(f1_by_nfeatures, data.frame(n_vars = n, F1 = f1))
+#   if (f1 > best_f1) { best_f1 <- f1; knn_fit <- fit_n; best_n <- n }
+# }
+# save(knn_fit, file = "knn_fit.RData")
+# save(f1_by_nfeatures, file = "f1_by_nfeatures.RData")
+load("knn_fit.RData")
+load("f1_by_nfeatures.RData")
+
+best_n <- f1_by_nfeatures$n_vars[which.max(f1_by_nfeatures$F1)]
+```
+
+```{r q2-knn-plots, fig.cap="KNN feature selection (left) and final k-tuning (right). Red markers indicate the selected values.", fig.height=3.5}
+p_feat <- ggplot(f1_by_nfeatures, aes(x = n_vars, y = F1)) +
+  geom_line(colour = "steelblue", linewidth = 0.8) +
+  geom_point(colour = "steelblue", size = 2) +
+  geom_vline(xintercept = best_n, linetype = "dashed", colour = "red") +
+  annotate("point", x = best_n,
+           y = f1_by_nfeatures$F1[f1_by_nfeatures$n_vars == best_n],
+           colour = "red", size = 3) +
+  labs(title = "Feature Selection",
+       x     = "Number of Features",
+       y     = "Best CV F1") +
+  theme_minimal(base_size = 10)
+
+knn_res <- knn_fit$results
+p_k <- ggplot(knn_res, aes(x = k, y = F1)) +
+  geom_line(colour = "steelblue", linewidth = 0.8) +
+  geom_point(colour = "steelblue", size = 1.5) +
+  geom_point(data = knn_res[knn_res$k == knn_fit$bestTune$k, ],
+             aes(x = k, y = F1), colour = "red", size = 3) +
+  annotate("text",
+           x     = knn_fit$bestTune$k + 2,
+           y     = knn_res$F1[knn_res$k == knn_fit$bestTune$k] - 0.003,
+           label = paste0("k = ", knn_fit$bestTune$k),
+           colour = "red", hjust = 0, size = 3) +
+  labs(title = "K-Neighbour Selection",
+       x     = "k",
+       y     = "Best CV F1") +
+  theme_minimal(base_size = 10)
+
+gridExtra::grid.arrange(p_feat, p_k, ncol = 2)
+knn_metrics <- get_cv_metrics(knn_fit, "KNN")
+```
+
+From the feature selection plot, It can be seen that number of features that gave the best F1 score in the training set was `r best_n`$ features. These features are: `r paste(vip_rf_imp[1:best_n], collapse = ", ")`
+From the K-Neighbour Selection plot, It can be seen that when the number of features used was `r best_n`$, the optimal number of neighbours was $k = `r knn_fit$bestTune$k`$. After this value there was a steady drop in F1 score.
+
+
+## Model Discussion
+
+```{r q2-cv-table}
+all_metrics <- rbind(en_metrics, rf_metrics, gbm_metrics, knn_metrics)
+rownames(all_metrics) <- NULL
+
+kable(all_metrics,
+      caption  = "10-fold CV performance metrics at $\\tau = 0.5$.",
+      booktabs = TRUE,
+      col.names = c("Model", "Accuracy", "F1", "Precision",
+                    "Recall", "Specificity", "AUROC")) |>
+  kable_styling(latex_options = c("HOLD_position", "striped"), font_size = 10)
+```
+
+```{r q2-cv-visual, fig.cap="10-fold CV F1 Score at $\\tau = 0.5$ across all four models.", fig.height=3.5}
+f1_summary <- data.frame(
+  Model = c("Elastic-net", "Random Forest", "GBM", "KNN"),
+  F1    = c(en_metrics$F1, rf_metrics$F1, gbm_metrics$F1, knn_metrics$F1)
+)
+
+ggplot(f1_summary, aes(x = F1, y = reorder(Model, F1), fill = Model)) +
+  geom_col(width = 0.5) +
+  geom_text(aes(label = round(F1, 3)), hjust = -0.3, size = 3.5) +
+  scale_fill_brewer(palette = "Set2") +
+  scale_x_continuous(limits = c(0, max(f1_summary$F1) + 0.05)) +
+  theme_minimal(base_size = 10) +
+  theme(legend.position = "none") +
+  labs(title = "10-fold CV F1 Score at \u03c4 = 0.5", x = "F1", y = NULL)
+```
+
+
+Based on the CV results, the **GBM** is selected as the final model. It achieves the highest values on Accuracy, F1, Precision, AUROC, and Recall, indicating it best balances the detection of high-price listings. 
+The random forest performs comparably on AUROC and Precision but slightly lower on F1. The Elastic-net performed reasonable well suggesting that a linear model can capture meaningful information from the data but the tree-based models methods better capture non-linear interactions that are likely present in Airbnb pricing data. KNN performed similarto the Elastic-net.
+
+\newpage
+
+# Question 3 – Threshold Optimisation
+
+
+## CV F1 as a Function of $\tau$ & ROC Curve with Optimal Point
+
+```{r q3ab, fig.cap="Left: CV F1 score as a function of $\\tau$. Right: CV ROC curve with the optimal $\\tau^*$ indicated.", fig.height=3.5, fig.width=10}
+gbm_pred <- gbm_fit$pred
+
+taus <- seq(0, 1, 0.001)
+F1   <- vapply(taus, function(tau) {
+  cp <- factor(ifelse(gbm_pred$Yes >= tau, "Yes", "No"),
+               levels = c("No", "Yes"))
+  cm <- confusionMatrix(cp, gbm_pred$obs, positive = "Yes")
+  ifelse(is.na(cm$byClass["F1"]), 0, cm$byClass["F1"])
+}, numeric(1))
+
+best_tau <- taus[which.max(F1)]
+best_f1  <- max(F1, na.rm = TRUE)
+
+p1 <- ggplot(data.frame(tau = taus, F1 = F1), aes(x = tau, y = F1)) +
+  geom_line(colour = "steelblue", linewidth = 0.8) +
+  geom_vline(xintercept = best_tau, linetype = "dashed", colour = "red") +
+  annotate("point", x = best_tau, y = best_f1, colour = "red", size = 3) +
+  annotate("text",
+           x = best_tau + 0.025, y = min(F1, na.rm = TRUE) + 0.01,
+           label  = paste0("\u03c4* = ", best_tau),
+           colour = "red", hjust = 0, size = 3.5) +
+  labs(title = "CV F1 vs Decision Threshold",
+       x     = expression(tau),
+       y     = "CV F1") +
+  theme_minimal(base_size = 11)
+
+roc_obj <- roc(gbm_pred$obs, gbm_pred$Yes, quiet = TRUE)
+roc_df  <- data.frame(
+  fpr = 1 - roc_obj$specificities,
+  tpr = roc_obj$sensitivities,
+  tau = roc_obj$thresholds
+)
+
+star_idx <- which.min(abs(roc_df$tau - best_tau))
+fpr_star <- roc_df$fpr[star_idx]
+tpr_star <- roc_df$tpr[star_idx]
+
+p2 <- ggplot(roc_df, aes(x = fpr, y = tpr)) +
+  geom_line(colour = "steelblue", linewidth = 0.9) +
+  geom_abline(linetype = "dashed", colour = "grey60") +
+  geom_point(aes(x = fpr_star, y = tpr_star), colour = "red", size = 3) +
+  annotate("text",
+           x      = fpr_star + 0.02,
+           y      = tpr_star - 0.05,
+           label  = paste0("F1 = ", round(best_f1, 3),
+                           "\n\u03c4* = ", best_tau),
+           colour = "red", hjust = 0, size = 3.5) +
+  labs(title = "CV ROC Curve",
+       x     = "False Positive Rate (1 \u2013 Specificity)",
+       y     = "True Positive Rate (Recall)") +
+  theme_minimal(base_size = 11)
+
+gridExtra::grid.arrange(p1, p2, ncol = 2)
+```
+The F1 score is maximised at $\tau^* = `r best_tau`$ with a maximum CV F1 Score of `r round(best_f1, 4)`. The optimal $\tau^*$ is somewhat below the default of 0.5, reflecting the mild class imbalance where the model benefits from a slightly more positive class assignment. The ROC curve shows strong discriminative performance (AUC = `r round(auc(roc_obj), 3)`), well above the 0.5 random baseline.
+
+
+## Performance on Test Set at $\tau^*$
+
+```{r q3c}
+test_probs <- predict(gbm_fit, newdata = test_set, type = "prob")[, "Yes"]
+get_test_metrics <- function(probs, labs, model_name, tau = 0.5) {
+  class_pred <- factor(ifelse(probs >= tau, "Yes", "No"), levels = c("No", "Yes"))
+  cm      <- confusionMatrix(class_pred, labs, positive = "Yes")
+  t_tab   <- table(predicted = class_pred, actual = labs)
+  f1      <- ifelse(is.na(F_meas(t_tab, relevant = "Yes", beta = 1)), 0,
+                    F_meas(t_tab, relevant = "Yes", beta = 1))
+  roc_obj <- roc(labs, probs, quiet = TRUE)
+  data.frame(
+    Model       = model_name,
+    Accuracy    = round(cm$overall["Accuracy"],   3),
+    F1          = round(f1,                        3),
+    Precision   = round(cm$byClass["Precision"],   3),
+    Recall      = round(cm$byClass["Recall"],      3),
+    Specificity = round(cm$byClass["Specificity"], 3),
+    AUROC       = round(auc(roc_obj),              3),
+    row.names   = NULL
+  )
+}
+test_star <- get_test_metrics(test_probs, test_set$HighPrice,
+                              paste0("Test (\u03c4* = ", best_tau, ")"),
+                              tau = best_tau)
+
+kable(test_star,
+      caption  = "Test set metrics for the GBM at the optimal threshold.",
+      booktabs = TRUE,
+      col.names = c("Setting", "Accuracy", "F1", "Precision",
+                    "Recall", "Specificity", "AUROC")) |>
+  kable_styling(latex_options = c("HOLD_position"), font_size = 10)
+```
+
+At the optimal threshold $\tau^* = `r best_tau`$, the GBM achieves a test set F1 of `r test_star$F1`, with recall of `r test_star$Recall` and precision of `r test_star$Precision`. The AUROC of `r test_star$AUROC` confirms strong discriminative ability on unseen listings, indicating the model generalises well beyond the training data.
+
+\newpage
+
+# Question 4 – Interpretation and Error Analysis
+
+## Variable Importance
+
+```{r q4a-vip, fig.cap="GBM variable importance: impurity-based (left) and permutation-based (right), showing the top 15 features.", fig.height=4.5}
+vip_imp <- vip(gbm_fit, num_features = 15) +
+  labs(title = "Impurity Importance",
+       x     = "Relative Influence",
+       y     = NULL) +
+  theme_minimal(base_size = 10)
+
+# Permutation importance
+x_train <- train_set |> select(-HighPrice)
+y_train <- train_set$HighPrice
+
+gbm_pred_wrapper <- function(object, newdata) {
+  p <- predict(object, newdata = newdata, type = "prob")[, "Yes"]
+  factor(ifelse(p >= best_tau, "Yes", "No"), levels = levels(y_train))
+}
+
+set.seed(2026)
+perm_imp <- vi_permute(
+  object        = gbm_fit,
+  feature_names = colnames(x_train),
+  train         = x_train,
+  target        = y_train,
+  metric        = "accuracy",
+  pred_wrapper  = gbm_pred_wrapper,
+  nsim          = 10
+)
+
+vip_perm <- vip(perm_imp, num_features = 15) +
+  labs(title = "Permutation Importance",
+       x     = "Mean Decrease in Accuracy",
+       y     = NULL) +
+  theme_minimal(base_size = 10)
+
+gridExtra::grid.arrange(vip_imp, vip_perm, ncol = 2)
+```
+
+Both importance measures agree that **`accommodates`**, **`bathrooms`**, and **`longitude`** are the three most influential predictors. This shows that the listing size is influential when it comes to the price, with **`accommodates`** and **`bathrooms`** appearing in the top three. This makes sense as larger listing will usually attract more guests.
+**`Longitude`** and **`Latitude`** show that location appears to be influential when it comes to the price of a listing.
+
+## Partial Dependence Plots
+
+```{r q4b-pdp, fig.cap="Partial dependence plots for the four most important features in the GBM model. The y-axis shows the marginal log-odds of HighPrice = Yes.", fig.height=5, warning=FALSE, message=FALSE}
+library(pdp)
+library(gridExtra)
+
+d <- gbm_fit$bestTune$n.trees
+
+pd_bed  <- partial(gbm_fit, pred.var = "bedrooms",    n.trees = d, prob = TRUE)
+pd_bath <- partial(gbm_fit, pred.var = "bathrooms",   n.trees = d, prob = TRUE)
+pd_acc  <- partial(gbm_fit, pred.var = "accommodates",n.trees = d, prob = TRUE)
+pd_lon  <- partial(gbm_fit, pred.var = "longitude",   n.trees = d, prob = TRUE)
+
+vars <- c("accommodates", "bathrooms", "longitude", "bedrooms")
+
+pdp_plots <- lapply(vars, function(v) {
+  pd <- partial(gbm_fit, pred.var = v, n.trees = d, prob = TRUE)
+  plotPartial(pd, ylab = "P(HighPrice = Yes)", xlab = v)
+})
+
+grid.arrange(grobs = pdp_plots, ncol = 2)
+```
+
+The partial dependence plots above illustrate the marginal effect of each predictor on the probability of a listing being high-priced, holding all other variables constant.
+
+`Bedrooms`: The predicted probability decreases from approximately `r round(max(pd_bed$yhat), 2)` for listings with 1-2 bedrooms to around `r round(min(pd_bed$yhat), 2)` for listings with five or more bedrooms, beyond which it stabilizes. This is counterintuitive as one might expect larger listings to result in higher prices but may reflect that very large properties tend to be located in lower-cost areas, where per-room pricing is more competitive.
+
+`Bathrooms`: The pattern mirrors that of bedrooms, declining from around `r round(max(pd_bath$yhat), 2)` for 1-2 bathrooms to approximately `r round(min(pd_bath$yhat), 2)` for four or more, then leveling off. Given the there is normarly a correlation between bathrooms and bedrooms, a similar explanation applies.
+
+`Accommodates`: The probability falls from approximately `r round(max(pd_acc$yhat), 2)` for listings accommodating 1-2 guests to around `r round(min(pd_acc$yhat), 2)` for those accommodating 10-12, before recovering slightly to `r round(pd_acc$yhat[which.max(pd_acc$accommodates)], 2)` at the upper end. Bedrooms, bathrooms, and accommodates collectively capture listing size, and the initial decline likely reflects the same location-driven pricing effect.
+`Longitude`: The predicted probability starts near `r round(pd_lon$yhat[1], 2)` at the western extent, dips slightly, then rises sharply to approximately `r round(max(pd_lon$yhat), 2)` around longitude `r round(pd_lon$longitude[which.max(pd_lon$yhat)], 1)`, remaining elevated eastward. 
+
+## False Positive and False Negative Analysis
+
+```{r q4c-errors}
+test_preds <- factor(ifelse(test_probs >= best_tau, "Yes", "No"),
+                     levels = c("No", "Yes"))
+
+test_aug <- test_set |>
+  mutate(
+    pred_prob = test_probs,
+    pred      = test_preds,
+    truth     = HighPrice,
+    error_type = case_when(
+      pred == "Yes" & truth == "No" ~ "False Positive",
+      pred == "No"  & truth == "Yes" ~ "False Negative",
+      TRUE ~ "Correct"
+    )
+  )
+
+fp_set <- test_aug |> filter(error_type == "False Positive") |>
+  arrange(desc(pred_prob)) |> slice_head(n = 5)
+
+fn_set <- test_aug |> filter(error_type == "False Negative") |>
+  arrange(pred_prob) |> slice_head(n = 5)
+
+display_cols <- c("accommodates", "bathrooms", "bedrooms",
+                  "host_listings_count", "neighbourhood_cleansed",
+                  "room_type", "pred_prob")
+
+kable(fp_set |> select(any_of(display_cols)) |>
+        rename(`Predicted Prob-Yes.` = pred_prob),
+      caption  = "Five false positives (predicted HighPrice = Yes, actual = No).",
+      booktabs = TRUE, digits = 3) |>
+  kable_styling(latex_options = c("HOLD_position", "scale_down"), font_size = 9)
+
+kable(fn_set |> select(any_of(display_cols)) |>
+        rename(`Predicted Prob-Yes.` = pred_prob),
+      caption  = "Five false negatives (predicted HighPrice = Yes, actual = No).",
+      booktabs = TRUE, digits = 3) |>
+  kable_styling(latex_options = c("HOLD_position", "scale_down"), font_size = 9)
+```
+
+**False positives** (predicted high-price, actually low-price) tend to occur for listings that look like high-price candidates on observed features — large, multi-bedroom, well-located. This may reflect hosts who deliberately undercut the market to ensure high occupancy, or listings with unobserved quality issues (poor reviews, austere furnishing) not captured in the feature set. Notably, some false positives involve hosts with large portfolios, consistent with discounting strategies.
+
+**False negatives** (predicted low-price, actually high-price). These tend to be smaller listings one or two bedrooms.This suggests that the model associates smaller listings with lower
+prices, however, these listings could have high price due to their prestige despite being smaller listings. 
+
